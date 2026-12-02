@@ -157,3 +157,66 @@ Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
     Route::get('/me/student/enrollments', [\App\Http\Controllers\Api\MyAcademicController::class, 'enrollments'])->middleware('institution.role:student');
     Route::get('/me/student/academic-records', [\App\Http\Controllers\Api\MyAcademicController::class, 'academicRecords'])->middleware('institution.role:student');
 });
+
+
+// FASE_HORARIOS_V1
+Route::middleware([
+    'auth:sanctum',
+    'institution.access',
+])->group(function () {
+    Route::get(
+        '/academic-schedules',
+        [\App\Http\Controllers\Api\AcademicScheduleController::class, 'index']
+    )->middleware('institution.role:institution_admin,registrar');
+
+    Route::get(
+        '/academic-schedules/{id}',
+        [\App\Http\Controllers\Api\AcademicScheduleController::class, 'show']
+    )->middleware('institution.role:institution_admin,registrar');
+
+    Route::post(
+        '/academic-schedules',
+        [\App\Http\Controllers\Api\AcademicScheduleController::class, 'store']
+    )->middleware('institution.role:institution_admin');
+});
+
+// FASE_HORARIOS_V2
+Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
+    Route::put('/academic-schedules/{id}', [\App\Http\Controllers\Api\AcademicScheduleController::class, 'update'])
+        ->middleware('institution.role:institution_admin');
+    Route::patch('/academic-schedules/{id}/deactivate', [\App\Http\Controllers\Api\AcademicScheduleController::class, 'deactivate'])
+        ->middleware('institution.role:institution_admin');
+    Route::get('/class-sessions', [\App\Http\Controllers\Api\ClassSessionController::class, 'index'])
+        ->middleware('institution.role:institution_admin,registrar');
+    Route::get('/class-sessions/{id}', [\App\Http\Controllers\Api\ClassSessionController::class, 'show'])
+        ->middleware('institution.role:institution_admin,registrar');
+    Route::post('/class-sessions', [\App\Http\Controllers\Api\ClassSessionController::class, 'store'])
+        ->middleware('institution.role:institution_admin');
+    Route::put('/class-sessions/{id}', [\App\Http\Controllers\Api\ClassSessionController::class, 'update'])
+        ->middleware('institution.role:institution_admin');
+});
+
+// FASE_ASISTENCIA_ESTUDIANTIL_V1
+Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
+    Route::get('/class-sessions/{id}/student-attendances', [\App\Http\Controllers\Api\StudentAttendanceController::class, 'index'])
+        ->whereNumber('id')->middleware('institution.role:institution_admin,registrar');
+    Route::put('/class-sessions/{id}/student-attendances', [\App\Http\Controllers\Api\StudentAttendanceController::class, 'update'])
+        ->whereNumber('id')->middleware('institution.role:institution_admin');
+});
+
+// FASE_CALIFICACIONES_V1
+Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
+    Route::get('/academic-offerings/{id}/gradebook', [\App\Http\Controllers\Api\GradingController::class, 'index'])->whereNumber('id')->middleware('institution.role:institution_admin,registrar');
+    Route::put('/academic-offerings/{id}/gradebook/scheme', [\App\Http\Controllers\Api\GradingController::class, 'configure'])->whereNumber('id')->middleware('institution.role:institution_admin');
+    Route::put('/academic-offerings/{id}/gradebook', [\App\Http\Controllers\Api\GradingController::class, 'update'])->whereNumber('id')->middleware('institution.role:institution_admin');
+});
+
+// FASE_CALIFICACIONES_V2
+Route::post('/academic-offerings/{id}/gradebook/close', [\App\Http\Controllers\Api\GradingController::class, 'close'])->whereNumber('id')->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
+
+// FASE_ASISTENCIA_DOCENTE_V1
+Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
+    Route::get('/teacher-attendances', [\App\Http\Controllers\Api\TeacherAttendanceController::class, 'index'])->middleware('institution.role:institution_admin,registrar');
+    Route::get('/class-sessions/{id}/teacher-attendances', [\App\Http\Controllers\Api\TeacherAttendanceController::class, 'show'])->whereNumber('id')->middleware('institution.role:institution_admin,registrar');
+    Route::put('/class-sessions/{id}/teacher-attendances', [\App\Http\Controllers\Api\TeacherAttendanceController::class, 'update'])->whereNumber('id')->middleware('institution.role:institution_admin');
+});

@@ -25,3 +25,10 @@ Thumbs.db
 
 # Respaldos de base de datos
 /respaldo_*.sql
+
+# Archivos locales de implementación y respaldo
+/.backup/
+/revision-*.txt
+/implementar-*.cjs
+/completar-*.cjs
+/cargar-demo-*.php
