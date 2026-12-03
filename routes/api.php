@@ -242,3 +242,11 @@ Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
     Route::get('/me/teacher/schedules', [\App\Http\Controllers\Api\MyAcademicController::class, 'teacherSchedules'])->middleware('institution.role:teacher');
     Route::get('/me/teacher/logbook', [\App\Http\Controllers\Api\MyAcademicController::class, 'teacherLogbook'])->middleware('institution.role:teacher');
 });
+
+// FASE 17.1: administracion global separada del contexto institucional.
+Route::get('/me/platform-access', [\App\Http\Controllers\Api\PlatformOverviewController::class, 'access'])
+    ->middleware('auth:sanctum');
+Route::middleware(['auth:sanctum', \App\Http\Middleware\EnsurePlatformAdmin::class])->prefix('platform')->group(function () {
+    Route::get('/summary', [\App\Http\Controllers\Api\PlatformOverviewController::class, 'summary']);
+    Route::get('/institutions', [\App\Http\Controllers\Api\PlatformOverviewController::class, 'institutions']);
+});
