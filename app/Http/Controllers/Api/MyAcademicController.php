@@ -8,7 +8,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Consultas de solo lectura para el titular de la membresia seleccionada.
+ * Consultas personales y bitacora del titular de la membresia seleccionada.
  * Requiere auth:sanctum, institution.access e institution.role:teacher/student.
  * Nunca acepta un identificador de docente/estudiante elegido por el cliente.
  */
@@ -294,10 +294,59 @@ class MyAcademicController extends Controller
             ->join('class_sessions as cs', 'cs.academic_schedule_id', '=', 'sc.id')
             ->leftJoin('teacher_attendances as ta', function ($join) use ($teacher) {
                 $join->on('ta.class_session_id', '=', 'cs.id')->where('ta.teacher_id', $teacher->id);
+            })
+            ->leftJoin('teacher_logbook_entries as lb', function ($join) use ($teacher) {
+                $join->on('lb.class_session_id', '=', 'cs.id')->where('lb.teacher_id', $teacher->id);
             });
         return response()->json($query->select([...$this->courseColumns(), 'cs.id as session_id', 'cs.session_date',
             'cs.start_time', 'cs.end_time', 'cs.status as session_status', 'cs.topic as session_topic', 'sc.classroom',
-            'ta.status as attendance_status', 'ta.check_in', 'ta.check_out', 'ta.topic as recorded_topic'])
+            'ta.status as attendance_status', 'ta.check_in', 'ta.check_out', 'ta.topic as recorded_topic',
+            'lb.topic as logbook_topic', 'lb.activities as logbook_activities', 'lb.observations as logbook_observations',
+            'lb.version as logbook_version', 'lb.updated_at as logbook_updated_at'])
             ->orderByDesc('cs.session_date')->orderByDesc('cs.id')->paginate(25));
+    }
+
+    public function updateTeacherLogbook(Request $request, int $id): JsonResponse
+    {
+        $data = $request->validate([
+            'topic' => 'required|string|max:255',
+            'activities' => 'nullable|string|max:10000',
+            'observations' => 'nullable|string|max:10000',
+            'expected_version' => 'required|integer|min:0',
+        ]);
+        [$tenant] = $this->teacherFor($request);
+        $entry = DB::transaction(function () use ($request, $id, $data, $tenant) {
+            // Same lock order as session administration. Serialize first writes as well.
+            $institution = DB::table('institutions')->where('id', $tenant)->lockForUpdate()->first();
+            abort_unless($institution && $institution->is_active, 403, 'Institucion no activa.');
+            [, $teacher] = $this->teacherFor($request);
+            abort_unless($teacher->is_active, 403, 'Docente inactivo.');
+            $session = $this->teacherCourseQuery($tenant, $teacher->id)
+                ->join('academic_schedules as sc', 'sc.academic_offering_id', '=', 'ao.id')
+                ->join('class_sessions as cs', 'cs.academic_schedule_id', '=', 'sc.id')
+                ->where('cs.id', $id)->first(['cs.id', 'cs.status']);
+            abort_if($session === null, 404, 'Sesion no asignada.');
+            $session = DB::table('class_sessions')->where('id', $id)->lockForUpdate()->first();
+            abort_if($session === null, 404, 'Sesion no encontrada.');
+            abort_unless($session->status === 'completed', 409, 'Solo se permite registrar bitacoras de sesiones realizadas.');
+            $query = DB::table('teacher_logbook_entries')->where('class_session_id', $id)->where('teacher_id', $teacher->id);
+            $existing = (clone $query)->lockForUpdate()->first();
+            $version = $existing ? (int) $existing->version : 0;
+            abort_if($version !== (int) $data['expected_version'], 409, 'La bitacora cambio. Actualiza antes de guardar.');
+            $values = [
+                'topic' => $data['topic'], 'activities' => $data['activities'] ?? null,
+                'observations' => $data['observations'] ?? null,
+                'version' => $version + 1, 'updated_by' => $request->user()->getAuthIdentifier(), 'updated_at' => now(),
+            ];
+            if ($existing) {
+                $query->update($values);
+            } else {
+                DB::table('teacher_logbook_entries')->insert($values + [
+                    'class_session_id' => $id, 'teacher_id' => $teacher->id, 'created_at' => now(),
+                ]);
+            }
+            return $query->first();
+        });
+        return response()->json(['data' => $entry]);
     }
 }

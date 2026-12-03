@@ -54,9 +54,28 @@ class JustificationController extends Controller
 
     public function store(Request $request)
     {
+        return $this->createRequest($request, false);
+    }
+
+    public function personalStore(Request $request)
+    {
+        return $this->createRequest($request, true);
+    }
+
+    private function createRequest(Request $request, bool $personal)
+    {
         $v = $request->validate(['type' => 'required|in:student,teacher', 'class_session_id' => 'required|integer|min:1', 'attendance_id' => 'required|integer|min:1', 'reason' => 'required|string|max:2000']);
-        return DB::transaction(function () use ($request, $v) {
-            $tenant = $this->lockAdmin($request);
+        return DB::transaction(function () use ($request, $v, $personal) {
+            if ($personal) {
+                $tenant = $this->tenant($request);
+                abort_unless(DB::table('institutions')->where('id', $tenant)->where('is_active', true)->lockForUpdate()->first(), 403);
+                [$role, $person] = $this->personalIdentity($request, true);
+                abort_unless($v['type'] === $role, 403);
+                // Check ownership before using the existing roster/absence rules.
+                abort_unless($this->personalMarks($tenant, $role, $person)->where('a.id', $v['attendance_id'])->where('a.class_session_id', $v['class_session_id'])->exists(), 404);
+            } else {
+                $tenant = $this->lockAdmin($request);
+            }
             [$row,$session,$offering] = $this->absence($request, $v['type'], (int) $v['class_session_id'], (int) $v['attendance_id']);
             $fk = $v['type'] === 'student' ? 'student_attendance_id' : 'teacher_attendance_id';
             abort_if(DB::table('attendance_justifications')->where($fk, $v['attendance_id'])->exists(), 409, 'Ya existe una solicitud para esta falta.');
@@ -69,8 +88,73 @@ class JustificationController extends Controller
                 'session_date' => substr($session['session_date'],0,10), 'reason' => $v['reason'], 'status' => 'pending',
                 'created_by' => $request->user()->id, 'created_at' => now(), 'updated_at' => now(),
             ]);
-            return response()->json(['data' => DB::table('attendance_justifications')->where('id',$id)->first()], 201);
+            $created = DB::table('attendance_justifications')->where('id',$id)->first();
+            if ($personal) unset($created->created_by, $created->reviewed_by);
+            return response()->json(['data' => $created], 201);
         }, 3);
+    }
+
+    private function personalIdentity(Request $request, bool $lock = false): array
+    {
+        $tenant = $this->tenant($request);
+        $q = DB::table('institution_user')->where('institution_id', $tenant)
+            ->where('user_id', $request->user()->id)->where('is_active', true)->whereIn('role', ['student', 'teacher']);
+        if ($lock) $q->lockForUpdate();
+        $membership = $q->first();
+        abort_unless($membership && $membership->person_id && DB::table('people')->where('id', $membership->person_id)->where('institution_id', $tenant)->exists(), 403);
+        return [$membership->role, (int) $membership->person_id];
+    }
+
+    // The owner is resolved from the selected membership, never from client input.
+    private function personalMarks(int $tenant, string $role, int $person)
+    {
+        $table = $role === 'student' ? 'student_attendances' : 'teacher_attendances';
+        $q = DB::table($table.' as a')->join('class_sessions as cs', 'cs.id', '=', 'a.class_session_id')
+            ->join('academic_schedules as sc', 'sc.id', '=', 'cs.academic_schedule_id')
+            ->join('academic_offerings as ao', 'ao.id', '=', 'sc.academic_offering_id')
+            ->join('academic_units as au', 'au.id', '=', 'ao.academic_unit_id')
+            ->join('academic_periods as ap', 'ap.id', '=', 'ao.academic_period_id')
+            ->leftJoin('campuses as c', 'c.id', '=', 'ao.campus_id')
+            ->where('au.institution_id', $tenant)->where('ap.institution_id', $tenant)
+            ->where(fn ($x) => $x->whereNull('ao.campus_id')->orWhere('c.institution_id', $tenant));
+        if ($role === 'teacher') {
+            $q->join('teachers as t', 't.id', '=', 'a.teacher_id')->where('t.person_id', $person)->where('t.institution_id', $tenant);
+        } else {
+            $q->join('enrollment_details as ed', 'ed.id', '=', 'a.enrollment_detail_id')
+                ->join('enrollments as e', 'e.id', '=', 'ed.enrollment_id')->join('students as st', 'st.id', '=', 'e.student_id')
+                ->join('academic_records as ar', 'ar.id', '=', 'e.academic_record_id')
+                ->join('academic_programs as pr', 'pr.id', '=', 'ar.academic_program_id')
+                ->join('academic_plans as pl', 'pl.id', '=', 'ar.academic_plan_id')
+                ->join('academic_programs as pp', 'pp.id', '=', 'pl.academic_program_id')
+                ->where('st.person_id', $person)->whereColumn('ed.academic_offering_id', 'ao.id')
+                ->whereColumn('e.academic_period_id', 'ao.academic_period_id')->whereColumn('ar.student_id', 'e.student_id')
+                ->where('pr.institution_id', $tenant)->where('pp.institution_id', $tenant);
+        }
+        return $q;
+    }
+
+    public function personalIndex(Request $request)
+    {
+        $v = $request->validate(['status' => 'sometimes|in:pending,approved,rejected', 'per_page' => 'sometimes|integer|min:1|max:100']);
+        $tenant = $this->tenant($request);
+        [$role, $person] = $this->personalIdentity($request);
+        $fk = $role === 'student' ? 'student_attendance_id' : 'teacher_attendance_id';
+        $q = DB::table('attendance_justifications as j')->where('j.institution_id', $tenant)->where('j.type', $role)
+            ->whereIn('j.'.$fk, $this->personalMarks($tenant, $role, $person)->select('a.id'));
+        if (isset($v['status'])) $q->where('j.status', $v['status']);
+        return response()->json($q->select(['j.id', 'j.type', 'j.class_session_id', 'j.course_name', 'j.section', 'j.session_date', 'j.reason', 'j.status', 'j.reviewer_notes', 'j.reviewed_at', 'j.created_at'])->orderByDesc('j.id')->paginate($v['per_page'] ?? 25));
+    }
+
+    public function personalCandidates(Request $request)
+    {
+        $v = $request->validate(['per_page' => 'sometimes|integer|min:1|max:100']);
+        $tenant = $this->tenant($request);
+        [$role, $person] = $this->personalIdentity($request);
+        $fk = $role === 'student' ? 'student_attendance_id' : 'teacher_attendance_id';
+        $q = $this->personalMarks($tenant, $role, $person)->where('a.status', 'absent')->where('cs.status', 'completed')
+            ->whereNotExists(fn ($x) => $x->selectRaw('1')->from('attendance_justifications as j')->whereColumn('j.'.$fk, 'a.id'));
+        if ($role === 'student') $q->whereNotExists(fn ($x) => $x->selectRaw('1')->from('grade_reports as g')->whereColumn('g.academic_offering_id', 'ao.id'));
+        return response()->json($q->select(['a.id as attendance_id', 'a.class_session_id', 'cs.session_date', 'au.name as course_name', 'ao.section'])->orderByDesc('cs.session_date')->orderByDesc('a.id')->paginate($v['per_page'] ?? 25));
     }
 
     public function verdict(Request $request, int $id)

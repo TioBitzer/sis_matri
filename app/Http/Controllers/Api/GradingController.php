@@ -166,6 +166,8 @@ class GradingController extends Controller
         $data = $request->validate([
             'passing_grade' => 'required|numeric|between:0,20|decimal:0,2',
             'minimum_attendance' => 'required|integer|between:0,100',
+            'use_institution_defaults' => 'sometimes|boolean',
+            'policy_version' => 'required_if:use_institution_defaults,1,true|integer|min:0|max:2147483647',
             'components' => 'required|array|min:1|max:20',
             'components.*.code' => 'required|string|max:20|regex:/^[A-Z0-9_-]+$/|distinct',
             'components.*.name' => 'required|string|max:120',
@@ -180,6 +182,14 @@ class GradingController extends Controller
             $this->assertOpen($offering);
             $this->writable($offering);
             $scheme = $this->scheme($offering);
+            if (!empty($data['use_institution_defaults'])) {
+                abort_if($scheme, 409, 'Los valores institucionales solo se aplican al crear un esquema nuevo.');
+                $policy = InstitutionAcademicPolicyController::defaultsFor($this->tenant($request));
+                abort_unless(isset($data['policy_version']) && (int) $data['policy_version'] === $policy['version'], 409, 'La política cambió. Actualice los valores institucionales.');
+                abort_unless((float) $data['passing_grade'] === $policy['passing_grade'] && (int) $data['minimum_attendance'] === $policy['minimum_attendance'], 409, 'Los valores no coinciden con la política institucional vigente.');
+                $data['passing_grade'] = $policy['passing_grade'];
+                $data['minimum_attendance'] = $policy['minimum_attendance'];
+            }
             if ($scheme) {
                 abort_if(StudentGrade::query()->whereIn('grade_component_id', $scheme->components->pluck('id'))->exists(), 409, 'No se modifica el esquema cuando ya existen notas.');
                 $scheme->components()->delete();
@@ -194,17 +204,76 @@ class GradingController extends Controller
         }, 3);
     }
 
+    private function assertTeacherAssignment(Request $request, AcademicOffering $offering, bool $lock = false): void
+    {
+        $tenant = $this->tenant($request);
+        $membership = DB::table('institution_user')->where('institution_id', $tenant)
+            ->where('user_id', $request->user()->getAuthIdentifier())->where('role', 'teacher')->where('is_active', true);
+        if ($lock) $membership->lockForUpdate();
+        $person = $membership->first();
+        abort_unless($person && $person->person_id && Institution::query()->whereKey($tenant)->where('is_active', true)->exists(), 403);
+        $teachers = DB::table('teachers')->where('institution_id', $tenant)->where('person_id', $person->person_id)
+            ->where('is_active', true)->whereExists(fn ($q) => $q->selectRaw('1')->from('people')
+                ->whereColumn('people.id', 'teachers.person_id')->where('people.institution_id', $tenant));
+        if ($lock) $teachers->lockForUpdate();
+        $teacher = $teachers->first();
+        abort_unless($teacher, 403, 'No hay una ficha docente activa vinculada.');
+        $assignments = DB::table('teaching_assignments')->where('teacher_id', $teacher->id)->where('academic_offering_id', $offering->id);
+        if ($lock) $assignments->lockForUpdate();
+        abort_unless($assignments->first(), 404, 'Curso no asignado.');
+    }
+
+    private function teacherBook(Request $request, AcademicOffering $offering): array
+    {
+        $book = $this->book($request, $offering);
+        $componentIds = collect(data_get($book, 'scheme.components', []))->pluck('id');
+        return [...$book, 'writable' => $book['report']['status'] === 'open' && $offering->is_active
+            && $offering->academicPeriod->is_active && $offering->academicUnit->is_active && $book['scheme'] !== null,
+            'rubric_component_ids' => DB::table('grade_rubrics')->whereIn('grade_component_id', $componentIds)->pluck('grade_component_id')->map(fn ($id) => (int) $id)->values()];
+    }
+
+    public function teacherIndex(Request $request, int $id)
+    {
+        $offering = $this->offering($request, $id);
+        $this->assertTeacherAssignment($request, $offering);
+        return response()->json($this->teacherBook($request, $offering));
+    }
+
+    public function teacherUpdate(Request $request, int $id)
+    {
+        return $this->updateGrades($request, $id, true);
+    }
+
+    public function teacherShowRubric(Request $request, int $id, int $component)
+    {
+        $offering = $this->offering($request, $id);
+        $this->assertTeacherAssignment($request, $offering);
+        return response()->json($this->rubricPayload($request, $offering, $component));
+    }
+
+    public function teacherEvaluateRubric(Request $request, int $id, int $component, int $detail)
+    {
+        return $this->saveRubricEvaluation($request, $id, $component, $detail, true);
+    }
+
     public function update(Request $request, int $id)
+    {
+        return $this->updateGrades($request, $id, false);
+    }
+
+    private function updateGrades(Request $request, int $id, bool $teacher)
     {
         $data = $request->validate([
             'grades' => 'required|array|min:1|max:500',
             'grades.*.enrollment_detail_id' => 'required|integer|min:1',
             'grades.*.grade_component_id' => 'required|integer|min:1',
             'grades.*.score' => 'required|numeric|between:0,20|decimal:0,2',
+            ...($teacher ? ['grades.*.expected_score' => 'present|nullable|numeric|between:0,20|decimal:0,2'] : []),
         ]);
-        return DB::transaction(function () use ($request, $id, $data) {
+        return DB::transaction(function () use ($request, $id, $data, $teacher) {
             Institution::query()->whereKey($this->tenant($request))->lockForUpdate()->firstOrFail();
             $offering = $this->offering($request, $id, true);
+            if ($teacher) $this->assertTeacherAssignment($request, $offering, true);
             $this->assertOpen($offering);
             $this->writable($offering);
             $scheme = $this->scheme($offering);
@@ -220,6 +289,12 @@ class GradingController extends Controller
                     throw ValidationException::withMessages(['grades' => 'Hay notas duplicadas, evaluaciones ajenas o inscripciones no habilitadas.']);
                 }
                 $seen[$key] = true;
+                if ($teacher) {
+                    abort_if(DB::table('grade_rubrics')->where('grade_component_id', $component)->exists(), 409, 'Esta evaluacion tiene rubrica. Use la evaluacion por criterios.');
+                    $current = StudentGrade::query()->where('grade_component_id', $component)->where('enrollment_detail_id', $detail)->first();
+                    $expected = $row['expected_score'] === null ? null : (float) $row['expected_score'];
+                    abort_if(($current ? (float) $current->score : null) !== $expected, 409, 'La nota cambio. Actualice antes de guardar.');
+                }
             }
             foreach ($data['grades'] as $row) {
                 $rubricScore = DB::table('grade_rubric_results as rr')->join('grade_rubrics as r', 'rr.grade_rubric_id', '=', 'r.id')
@@ -227,7 +302,7 @@ class GradingController extends Controller
                 abort_if($rubricScore !== null && (float) $rubricScore !== (float) $row['score'], 409, 'Esta nota proviene de una rubrica. Corrijala desde Rubricas y Criterios.');
                 StudentGrade::updateOrCreate(['grade_component_id' => $row['grade_component_id'], 'enrollment_detail_id' => $row['enrollment_detail_id']], ['score' => $row['score'], 'recorded_by' => $request->user()->id]);
             }
-            return response()->json($this->book($request, $offering));
+            return response()->json($teacher ? $this->teacherBook($request, $offering) : $this->book($request, $offering));
         }, 3);
     }
     public function close(Request $request, int $id)
@@ -338,6 +413,11 @@ class GradingController extends Controller
 
     public function evaluateRubric(Request $request, int $id, int $component, int $detail)
     {
+        return $this->saveRubricEvaluation($request, $id, $component, $detail, false);
+    }
+
+    private function saveRubricEvaluation(Request $request, int $id, int $component, int $detail, bool $teacher)
+    {
         $data = $request->validate([
             'rubric_version' => 'required|integer|min:1', 'evaluation_version' => 'required|integer|min:0',
             'selections' => 'required|array|min:1|max:20', 'selections.*' => 'required|integer|between:0,3',
@@ -345,9 +425,10 @@ class GradingController extends Controller
             'expected_score' => 'present|nullable|numeric|between:0,20|decimal:0,2',
             'replace_existing' => 'required|boolean',
         ]);
-        return DB::transaction(function () use ($request, $id, $component, $detail, $data) {
+        return DB::transaction(function () use ($request, $id, $component, $detail, $data, $teacher) {
             Institution::query()->whereKey($this->tenant($request))->lockForUpdate()->firstOrFail();
             $offering = $this->offering($request, $id, true);
+            if ($teacher) $this->assertTeacherAssignment($request, $offering, true);
             $this->assertOpen($offering); $this->writable($offering); $this->rubricComponent($offering, $component);
             $this->details($request, $offering)->where('status', 'active')->whereHas('enrollment', fn ($e) => $e->where('status', 'active'))->lockForUpdate()->findOrFail($detail);
             $rubric = DB::table('grade_rubrics')->where('grade_component_id', $component)->first();

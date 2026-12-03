@@ -250,3 +250,29 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\EnsurePlatformAdmin::cla
     Route::get('/summary', [\App\Http\Controllers\Api\PlatformOverviewController::class, 'summary']);
     Route::get('/institutions', [\App\Http\Controllers\Api\PlatformOverviewController::class, 'institutions']);
 });
+
+// FASE 18.1: libro y evaluaciones de cursos asignados al docente.
+Route::middleware(['auth:sanctum', 'institution.access', 'institution.role:teacher'])->group(function () {
+    Route::get('/me/teacher/courses/{id}/gradebook', [\App\Http\Controllers\Api\GradingController::class, 'teacherIndex'])->whereNumber('id');
+    Route::put('/me/teacher/courses/{id}/gradebook', [\App\Http\Controllers\Api\GradingController::class, 'teacherUpdate'])->whereNumber('id');
+    Route::get('/me/teacher/courses/{id}/gradebook/components/{component}/rubric', [\App\Http\Controllers\Api\GradingController::class, 'teacherShowRubric'])->whereNumber('id')->whereNumber('component');
+    Route::put('/me/teacher/courses/{id}/gradebook/components/{component}/rubric/evaluations/{detail}', [\App\Http\Controllers\Api\GradingController::class, 'teacherEvaluateRubric'])->whereNumber('id')->whereNumber('component')->whereNumber('detail');
+});
+
+// FASE 18.2: bitacora propia del docente, independiente de las marcas de asistencia.
+Route::put('/me/teacher/logbook/{id}', [\App\Http\Controllers\Api\MyAcademicController::class, 'updateTeacherLogbook'])
+    ->whereNumber('id')->middleware(['auth:sanctum', 'institution.access', 'institution.role:teacher']);
+
+// FASE 18.3: solicitudes personales; la resolucion sigue siendo administrativa.
+Route::middleware(['auth:sanctum', 'institution.access', 'institution.role:student,teacher'])->prefix('me/justifications')->group(function () {
+    Route::get('/', [\App\Http\Controllers\Api\JustificationController::class, 'personalIndex']);
+    Route::get('/candidates', [\App\Http\Controllers\Api\JustificationController::class, 'personalCandidates']);
+    Route::post('/', [\App\Http\Controllers\Api\JustificationController::class, 'personalStore']);
+});
+
+
+// Fase 18.4: políticas de referencia institucionales, sin efectos retroactivos.
+Route::middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin'])->group(function () {
+    Route::get('/academic-policy', [\App\Http\Controllers\Api\InstitutionAcademicPolicyController::class, 'show']);
+    Route::put('/academic-policy', [\App\Http\Controllers\Api\InstitutionAcademicPolicyController::class, 'update']);
+});
