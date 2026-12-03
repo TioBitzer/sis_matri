@@ -82,7 +82,7 @@ class GradingController extends Controller
         return [...$counts, 'eligible_sessions' => array_sum($counts), 'percentage' => $percentage];
     }
 
-    private function book(Request $request, AcademicOffering $offering): array
+    private function book(Request $request, AcademicOffering $offering, ?int $detailId = null): array
     {
         $report = $this->report($offering);
         if ($report) {
@@ -91,12 +91,14 @@ class GradingController extends Controller
                 'scheme' => json_decode($report->scheme_snapshot, true, 512, JSON_THROW_ON_ERROR),
                 'report' => ['id' => $report->id, 'status' => 'closed', 'closed_at' => $report->closed_at, 'closed_by' => $report->closed_by],
                 'data' => DB::table('grade_report_entries')->where('grade_report_id', $report->id)
+                    ->when($detailId !== null, fn ($q) => $q->where('enrollment_detail_id', $detailId))
                     ->orderBy('enrollment_detail_id')->get()->map(fn ($row) => json_decode($row->snapshot, true, 512, JSON_THROW_ON_ERROR))->values()];
         }
         $scheme = $this->scheme($offering);
         $components = $scheme?->components ?? collect();
         $recorded = StudentGrade::query()->whereIn('grade_component_id', $components->pluck('id'))->select('enrollment_detail_id');
         $details = $this->details($request, $offering)
+            ->when($detailId !== null, fn ($q) => $q->whereKey($detailId))
             ->where(fn ($q) => $q->whereIn('id', $recorded)->orWhere(fn ($a) => $a->where('status', 'active')->whereHas('enrollment', fn ($e) => $e->where('status', 'active'))))
             ->with('enrollment.student.person')->orderBy('id')->get();
         $marks = StudentGrade::query()->whereIn('grade_component_id', $components->pluck('id'))->whereIn('enrollment_detail_id', $details->pluck('id'))->get()->groupBy('enrollment_detail_id');
@@ -133,6 +135,25 @@ class GradingController extends Controller
             ];
         })->values();
         return ['success' => true, 'offering' => $offering, 'scheme' => $scheme, 'report' => ['status' => 'open'], 'data' => $rows];
+    }
+
+    /** Internal use only: returns one verified student's result, never the administrative book. */
+    public function personalDetailBook(Request $request, int $offeringId, int $detailId): array
+    {
+        $tenant = $this->tenant($request);
+        $offering = $this->offering($request, $offeringId);
+        $personId = DB::table('institution_user')->where('institution_id', $tenant)
+            ->where('user_id', $request->user()->getAuthIdentifier())->where('role', 'student')
+            ->where('is_active', true)->value('person_id');
+        abort_if($personId === null, 403);
+        abort_unless($this->details($request, $offering)->whereKey($detailId)
+            ->whereHas('enrollment.student', fn ($q) => $q->where('person_id', $personId))->exists(), 404);
+        $book = $this->book($request, $offering, $detailId);
+        $row = $book['data']->first();
+        if ($row !== null) unset($row['student']);
+        return ['report_status' => $book['report']['status'],
+            'closed_at' => $book['report']['closed_at'] ?? null,
+            'scheme' => $book['scheme'], 'result' => $row];
     }
 
     public function index(Request $request, int $id)

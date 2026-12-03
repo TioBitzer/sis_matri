@@ -230,3 +230,15 @@ Route::put('/academic-offerings/{id}/gradebook/components/{component}/rubric/eva
 Route::get('/justifications', [\App\Http\Controllers\Api\JustificationController::class, 'index'])->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
 Route::post('/justifications', [\App\Http\Controllers\Api\JustificationController::class, 'store'])->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
 Route::patch('/justifications/{id}/verdict', [\App\Http\Controllers\Api\JustificationController::class, 'verdict'])->whereNumber('id')->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
+
+// FASE 16.1: consultas personales, sin permisos administrativos.
+Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
+    Route::get('/me/student/courses', [\App\Http\Controllers\Api\MyAcademicController::class, 'studentCourses'])->middleware('institution.role:student');
+    Route::get('/me/student/schedules', [\App\Http\Controllers\Api\MyAcademicController::class, 'studentSchedules'])->middleware('institution.role:student');
+    Route::get('/me/student/grades', [\App\Http\Controllers\Api\MyAcademicController::class, 'studentGrades'])->middleware('institution.role:student');
+    Route::get('/me/student/attendance', [\App\Http\Controllers\Api\MyAcademicController::class, 'studentAttendance'])->middleware('institution.role:student');
+    Route::get('/me/teacher/courses', [\App\Http\Controllers\Api\MyAcademicController::class, 'teacherCourses'])->middleware('institution.role:teacher');
+    Route::get('/me/teacher/courses/{id}', [\App\Http\Controllers\Api\MyAcademicController::class, 'teacherCourse'])->whereNumber('id')->middleware('institution.role:teacher');
+    Route::get('/me/teacher/schedules', [\App\Http\Controllers\Api\MyAcademicController::class, 'teacherSchedules'])->middleware('institution.role:teacher');
+    Route::get('/me/teacher/logbook', [\App\Http\Controllers\Api\MyAcademicController::class, 'teacherLogbook'])->middleware('institution.role:teacher');
+});
