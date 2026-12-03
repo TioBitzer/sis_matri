@@ -201,6 +201,9 @@ class GradingController extends Controller
                 $seen[$key] = true;
             }
             foreach ($data['grades'] as $row) {
+                $rubricScore = DB::table('grade_rubric_results as rr')->join('grade_rubrics as r', 'rr.grade_rubric_id', '=', 'r.id')
+                    ->where('r.grade_component_id', $row['grade_component_id'])->where('rr.enrollment_detail_id', $row['enrollment_detail_id'])->value('rr.score');
+                abort_if($rubricScore !== null && (float) $rubricScore !== (float) $row['score'], 409, 'Esta nota proviene de una rubrica. Corrijala desde Rubricas y Criterios.');
                 StudentGrade::updateOrCreate(['grade_component_id' => $row['grade_component_id'], 'enrollment_detail_id' => $row['enrollment_detail_id']], ['score' => $row['score'], 'recorded_by' => $request->user()->id]);
             }
             return response()->json($this->book($request, $offering));
@@ -214,6 +217,9 @@ class GradingController extends Controller
             $this->assertOpen($offering);
             $this->writable($offering);
             $book = $this->book($request, $offering);
+            // FASE_JUSTIFICACIONES_V1
+            abort_if(DB::table('attendance_justifications as j')->join('class_sessions as cs','cs.id','=','j.class_session_id')->join('academic_schedules as sc','sc.id','=','cs.academic_schedule_id')
+                ->where('j.institution_id',$this->tenant($request))->where('j.type','student')->where('j.status','pending')->where('sc.academic_offering_id',$offering->id)->exists(),409,'Resuelva las solicitudes de justificación pendientes antes de cerrar el acta.');
             abort_unless($book['scheme'], 409, 'Configure primero el esquema de evaluacion.');
             abort_if(DB::table('class_sessions as cs')->join('academic_schedules as sc', 'cs.academic_schedule_id', '=', 'sc.id')
                 ->where('sc.academic_offering_id', $offering->id)->where('cs.status', 'scheduled')->exists(), 409, 'Hay sesiones programadas pendientes de realizar o cancelar.');
@@ -236,6 +242,115 @@ class GradingController extends Controller
                 ]);
             }
             return response()->json($this->book($request, $offering));
+        }, 3);
+    }
+    // FASE_RUBRICAS_V1
+    private function rubricComponent(AcademicOffering $offering, int $component): void
+    {
+        abort_unless($this->scheme($offering)?->components->contains(fn ($c) => (int) $c->id === $component), 404);
+    }
+
+    private function rubricPayload(Request $request, AcademicOffering $offering, int $component): array
+    {
+        $this->rubricComponent($offering, $component);
+        $book = $this->book($request, $offering);
+        $rubric = DB::table('grade_rubrics')->where('grade_component_id', $component)->first();
+        $criteria = $rubric ? json_decode($rubric->criteria, true, 512, JSON_THROW_ON_ERROR) : [];
+        $rows = collect($book['data']);
+        $results = $rubric ? DB::table('grade_rubric_results')->where('grade_rubric_id', $rubric->id)
+            ->whereIn('enrollment_detail_id', $rows->pluck('enrollment_detail_id'))->get()->keyBy('enrollment_detail_id') : collect();
+        return ['success' => true, 'component_id' => $component, 'report' => $book['report'],
+            'writable' => $book['report']['status'] === 'open' && $offering->is_active && $offering->academicPeriod->is_active && $offering->academicUnit->is_active,
+            'rubric' => $rubric ? ['id' => (int) $rubric->id, 'criteria' => $criteria, 'version' => (int) $rubric->version, 'locked' => DB::table('grade_rubric_results')->where('grade_rubric_id', $rubric->id)->exists()] : null,
+            'data' => $rows->map(function ($row) use ($results, $component) {
+                $result = $results->get($row['enrollment_detail_id']);
+                $grade = collect($row['scores'])->firstWhere('grade_component_id', $component);
+                return ['enrollment_detail_id' => $row['enrollment_detail_id'], 'student' => $row['student'],
+                    'active' => $row['enrollment_status'] === 'active' && $row['detail_status'] === 'active',
+                    'official_score' => $grade['score'] ?? null,
+                    'evaluation' => $result ? ['selections' => json_decode($result->selections, true, 512, JSON_THROW_ON_ERROR), 'score' => (float) $result->score, 'feedback' => $result->feedback, 'version' => (int) $result->version, 'recorded_by' => $result->recorded_by] : null];
+            })->values()];
+    }
+
+    public function showRubric(Request $request, int $id, int $component)
+    {
+        return response()->json($this->rubricPayload($request, $this->offering($request, $id), $component));
+    }
+
+    public function configureRubric(Request $request, int $id, int $component)
+    {
+        $data = $request->validate([
+            'version' => 'required|integer|min:0',
+            'criteria' => 'required|array|min:1|max:20',
+            'criteria.*' => 'required|array:name,weight,levels',
+            'criteria.*.name' => 'required|string|max:120|distinct',
+            'criteria.*.weight' => 'required|integer|between:1,100',
+            'criteria.*.levels' => 'required|array|size:4',
+            'criteria.*.levels.*' => 'required|array:label,percentage,description',
+            'criteria.*.levels.*.label' => 'required|string|max:60',
+            'criteria.*.levels.*.percentage' => 'required|integer|between:0,100',
+            'criteria.*.levels.*.description' => 'required|string|max:1000',
+        ]);
+        if (!array_is_list($data['criteria']) || (int) array_sum(array_column($data['criteria'], 'weight')) !== 100) {
+            throw ValidationException::withMessages(['criteria' => 'Los pesos de los criterios deben sumar 100%.']);
+        }
+        foreach ($data['criteria'] as $criterion) {
+            $levels = $criterion['levels'];
+            $p = array_map('intval', array_column($levels, 'percentage'));
+            if (!array_is_list($levels) || $p[0] !== 100 || $p[0] <= $p[1] || $p[1] <= $p[2] || $p[2] <= $p[3] || count(array_unique(array_column($levels, 'label'))) !== 4) {
+                throw ValidationException::withMessages(['criteria' => 'Cada criterio requiere cuatro niveles distintos, descendentes desde 100%.']);
+            }
+        }
+        return DB::transaction(function () use ($request, $id, $component, $data) {
+            Institution::query()->whereKey($this->tenant($request))->lockForUpdate()->firstOrFail();
+            $offering = $this->offering($request, $id, true);
+            $this->assertOpen($offering); $this->writable($offering); $this->rubricComponent($offering, $component);
+            $current = DB::table('grade_rubrics')->where('grade_component_id', $component)->first();
+            abort_if((int) ($current->version ?? 0) !== (int) $data['version'], 409, 'La rubrica cambio. Actualice antes de guardar.');
+            abort_if($current && DB::table('grade_rubric_results')->where('grade_rubric_id', $current->id)->exists(), 409, 'La rubrica ya tiene evaluaciones y no se puede cambiar.');
+            $values = ['criteria' => json_encode($data['criteria'], JSON_THROW_ON_ERROR), 'version' => (int) $data['version'] + 1, 'updated_at' => now()];
+            if ($current) DB::table('grade_rubrics')->where('id', $current->id)->update($values);
+            else DB::table('grade_rubrics')->insert([...$values, 'grade_component_id' => $component, 'created_at' => now()]);
+            return response()->json($this->rubricPayload($request, $offering, $component));
+        }, 3);
+    }
+
+    public function evaluateRubric(Request $request, int $id, int $component, int $detail)
+    {
+        $data = $request->validate([
+            'rubric_version' => 'required|integer|min:1', 'evaluation_version' => 'required|integer|min:0',
+            'selections' => 'required|array|min:1|max:20', 'selections.*' => 'required|integer|between:0,3',
+            'feedback' => 'nullable|string|max:4000',
+            'expected_score' => 'present|nullable|numeric|between:0,20|decimal:0,2',
+            'replace_existing' => 'required|boolean',
+        ]);
+        return DB::transaction(function () use ($request, $id, $component, $detail, $data) {
+            Institution::query()->whereKey($this->tenant($request))->lockForUpdate()->firstOrFail();
+            $offering = $this->offering($request, $id, true);
+            $this->assertOpen($offering); $this->writable($offering); $this->rubricComponent($offering, $component);
+            $this->details($request, $offering)->where('status', 'active')->whereHas('enrollment', fn ($e) => $e->where('status', 'active'))->lockForUpdate()->findOrFail($detail);
+            $rubric = DB::table('grade_rubrics')->where('grade_component_id', $component)->first();
+            abort_unless($rubric && (int) $rubric->version === (int) $data['rubric_version'], 409, 'La rubrica no existe o cambio. Actualice.');
+            $criteria = json_decode($rubric->criteria, true, 512, JSON_THROW_ON_ERROR);
+            if (!array_is_list($data['selections']) || count($data['selections']) !== count($criteria)) {
+                throw ValidationException::withMessages(['selections' => 'Seleccione un nivel para todos los criterios.']);
+            }
+            $sum = 0;
+            foreach ($criteria as $index => $criterion) $sum += (int) $criterion['weight'] * (int) $criterion['levels'][(int) $data['selections'][$index]]['percentage'];
+            $score = round($sum * 20 / 10000, 2);
+            $keys = ['grade_rubric_id' => $rubric->id, 'enrollment_detail_id' => $detail];
+            $existing = DB::table('grade_rubric_results')->where($keys)->first();
+            abort_if((int) ($existing->version ?? 0) !== (int) $data['evaluation_version'], 409, 'La evaluacion cambio. Actualice.');
+            $grade = StudentGrade::query()->where('grade_component_id', $component)->where('enrollment_detail_id', $detail)->first();
+            $currentScore = $grade ? (float) $grade->score : null;
+            $expected = $data['expected_score'] === null ? null : (float) $data['expected_score'];
+            abort_if($currentScore !== $expected, 409, 'La nota oficial cambio. Actualice.');
+            abort_if($currentScore !== null && $currentScore !== $score && !$data['replace_existing'], 409, 'Confirme el reemplazo de la nota oficial existente.');
+            $values = ['selections' => json_encode(array_map('intval', $data['selections']), JSON_THROW_ON_ERROR), 'score' => $score, 'feedback' => $data['feedback'] ?? null, 'version' => (int) $data['evaluation_version'] + 1, 'recorded_by' => $request->user()->id, 'updated_at' => now()];
+            if ($existing) DB::table('grade_rubric_results')->where($keys)->update($values);
+            else DB::table('grade_rubric_results')->insert([...$keys, ...$values, 'created_at' => now()]);
+            StudentGrade::updateOrCreate(['grade_component_id' => $component, 'enrollment_detail_id' => $detail], ['score' => $score, 'recorded_by' => $request->user()->id]);
+            return response()->json($this->rubricPayload($request, $offering, $component));
         }, 3);
     }
 }

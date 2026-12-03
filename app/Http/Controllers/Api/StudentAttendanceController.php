@@ -99,6 +99,10 @@ class StudentAttendanceController extends Controller
             if (count($ids) !== count($allowed) || array_diff($ids, $allowed)) {
                 throw ValidationException::withMessages(['attendances' => 'Hay inscripciones que no corresponden a esta sesión o no están habilitadas.']);
             }
+            // FASE_JUSTIFICACIONES_V1: las resoluciones aprobadas no se reescriben.
+            abort_if(DB::table('attendance_justifications as j')->join('student_attendances as a','a.id','=','j.student_attendance_id')
+                ->where('j.institution_id',$this->institutionId($request))->where('j.status','approved')
+                ->where('a.class_session_id',$session->id)->whereIn('a.enrollment_detail_id',$ids)->exists(),409,'Una falta justificada mediante solicitud aprobada no se puede editar directamente.');
             foreach ($data['attendances'] as $row) {
                 StudentAttendance::updateOrCreate([
                     'class_session_id' => $session->id,

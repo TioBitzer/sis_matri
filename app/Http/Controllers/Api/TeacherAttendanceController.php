@@ -131,6 +131,8 @@ class TeacherAttendanceController extends Controller
             if ($v['status'] === 'excused' && !trim($v['observations'] ?? '')) {
                 throw ValidationException::withMessages(['observations' => 'Indique el motivo de la justificación.']);
             }
+            // FASE_JUSTIFICACIONES_V1
+            abort_if($existing && DB::table('attendance_justifications')->where('institution_id',$this->tenant($request))->where('teacher_attendance_id',$existing->id)->where('status','approved')->exists(),409,'Una falta justificada mediante solicitud aprobada no se puede editar directamente.');
             TeacherAttendance::updateOrCreate(['class_session_id' => $id, 'teacher_id' => $teacher->id], [
                 'status' => $v['status'], 'check_in' => $in, 'check_out' => $out, 'topic' => $v['topic'] ?? null,
                 'observations' => $v['observations'] ?? null, 'recorded_by' => $request->user()->id,

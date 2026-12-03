@@ -32,3 +32,7 @@ Thumbs.db
 /implementar-*.cjs
 /completar-*.cjs
 /cargar-demo-*.php
+
+# Exportaciones locales de rutas
+/rutas-backend-phase-*.json
+/rutas-backend-phase-*.txt

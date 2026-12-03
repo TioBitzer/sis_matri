@@ -220,3 +220,13 @@ Route::middleware(['auth:sanctum', 'institution.access'])->group(function () {
     Route::get('/class-sessions/{id}/teacher-attendances', [\App\Http\Controllers\Api\TeacherAttendanceController::class, 'show'])->whereNumber('id')->middleware('institution.role:institution_admin,registrar');
     Route::put('/class-sessions/{id}/teacher-attendances', [\App\Http\Controllers\Api\TeacherAttendanceController::class, 'update'])->whereNumber('id')->middleware('institution.role:institution_admin');
 });
+
+// FASE_RUBRICAS_V1
+Route::get('/academic-offerings/{id}/gradebook/components/{component}/rubric', [\App\Http\Controllers\Api\GradingController::class, 'showRubric'])->whereNumber('id')->whereNumber('component')->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin,registrar']);
+Route::put('/academic-offerings/{id}/gradebook/components/{component}/rubric', [\App\Http\Controllers\Api\GradingController::class, 'configureRubric'])->whereNumber('id')->whereNumber('component')->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
+Route::put('/academic-offerings/{id}/gradebook/components/{component}/rubric/evaluations/{detail}', [\App\Http\Controllers\Api\GradingController::class, 'evaluateRubric'])->whereNumber('id')->whereNumber('component')->whereNumber('detail')->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
+
+// FASE_JUSTIFICACIONES_V1
+Route::get('/justifications', [\App\Http\Controllers\Api\JustificationController::class, 'index'])->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
+Route::post('/justifications', [\App\Http\Controllers\Api\JustificationController::class, 'store'])->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
+Route::patch('/justifications/{id}/verdict', [\App\Http\Controllers\Api\JustificationController::class, 'verdict'])->whereNumber('id')->middleware(['auth:sanctum', 'institution.access', 'institution.role:institution_admin']);
